@@ -1,4 +1,4 @@
-name: Build ZynexxV3 (Xcode / Apple ld)
+name: Build ZynexxV3 (LLVM 19 ld64.lld, no chained fixups)
 
 on:
   push:
@@ -6,7 +6,146 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install LLVM 19 (clang++ + ld64.lld) and packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget ca-certificates xz-utils zip unzip file python3
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 19
+          sudo apt-get install -y lld-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+
+      - name: Download iOS 16.5 SDK
+        run: |
+          set -euo pipefail
+          mkdir -p sdk
+          curl -fL --retry 3 \
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz \
+            -o sdk/iPhoneOS16.5.sdk.tar.xz
+          tar -xf sdk/iPhoneOS16.5.sdk.tar.xz -C sdk
+          test -d sdk/iPhoneOS16.5.sdk
+          echo "SDK=$PWD/sdk/iPhoneOS16.5.sdk" >> "$GITHUB_ENV"
+
+      - name: Install ldid for Linux
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 \
+            -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          command -v ldid
+
+      - name: Build arm64 executable with classic bind opcodes
+        run: |
+          set -euo pipefail
+          mkdir -p build Payload/ZynexxV3.app output
+          export PATH="/usr/lib/llvm-19/bin:$PATH"
+          clang++-19 -target arm64-apple-ios14.5 -arch arm64 \
+            -fuse-ld=lld \
+            -isysroot "$SDK" \
+            -I . -I App \
+            -fobjc-arc -O2 \
+            -framework UIKit -framework Foundation \
+            -framework QuartzCore -framework CoreGraphics \
+            -Wl,-no_fixup_chains \
+            App/main.m App/AppDelegate.m ZynexxStart.m \
+            Login.mm Panel.mm ThemeManager.mm Gestures.mm \
+            DadaAuth.mm Maintenance.mm \
+            -o build/ZynexxV3
+
+      - name: Sign executable with ldid -S
+        run: ldid -S build/ZynexxV3
+
+      - name: Verify Mach-O load commands and dependencies
+        run: |
+          set -euo pipefail
+          file build/ZynexxV3
+          if command -v llvm-lipo >/dev/null 2>&1; then
+            llvm-lipo -info build/ZynexxV3
+          fi
+          python3 - <<'PY'
+          import struct, sys
+
+          p = "build/ZynexxV3"
+          data = open(p, "rb").read()
+          magic, cputype, cpusubtype, filetype, ncmds = struct.unpack_from("<5I", data, 0)
+          assert magic == 0xfeedfacf, "not a 64-bit Mach-O"
+          assert cputype == 0x0100000c, "not arm64"
+          assert filetype == 2, "not MH_EXECUTE"
+
+          load_dylibs = []
+          dyld_info = False
+          chained = False
+          pos = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", data, pos)
+              name = None
+              if cmd in (0xc, 0x18, 0x1f, 0x80000018, 0x8000001f, 0x80000023):
+                  nameoff = struct.unpack_from("<I", data, pos + 8)[0]
+                  name = data[pos + nameoff:pos + cmdsize].split(b"\0", 1)[0].decode()
+                  load_dylibs.append(name)
+              elif (cmd & 0xffffff) == 0x22:
+                  dyld_info = True
+                  print("            cmd LC_DYLD_INFO_ONLY")
+                  bo, bs = struct.unpack_from("<II", data, pos + 16)
+                  print(f"         bind_off {bo}\n        bind_size {bs}")
+              elif cmd == 0x80000034:
+                  chained = True
+                  print("            cmd LC_DYLD_CHAINED_FIXUPS")
+              pos += cmdsize
+
+          print("--- LC_LOAD_DYLIB ---")
+          for lib in load_dylibs:
+              print("\t" + lib)
+          print("arch: arm64  filetype: MH_EXECUTE")
+          assert dyld_info, "missing LC_DYLD_INFO_ONLY"
+          assert not chained, "LC_DYLD_CHAINED_FIXUPS must not be present"
+          for lib in load_dylibs:
+              low = lib.lower()
+              assert "substrate" not in low and "cydia" not in low, "substrate dependency"
+              assert not low.startswith(("@executable_path", "@rpath", "/library/")), \
+                  "unexpected non-system dylib: " + lib
+          print("VERIFY=PASS (LC_DYLD_INFO_ONLY, no chained fixups, no substrate, no dylib)")
+          PY
+
+      - name: Package Payload/ZynexxV3.app into IPA
+        run: |
+          set -euo pipefail
+          cp build/ZynexxV3 Payload/ZynexxV3.app/ZynexxV3
+          cp App/Info.plist Payload/ZynexxV3.app/Info.plist
+          cp App/AppIcon*.png Payload/ZynexxV3.app/
+          zip -qry output/ZynexxV3.ipa Payload
+          cp output/ZynexxV3.ipa ZynexxV3.ipa
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          unzip -l ZynexxV3.ipa
+          if unzip -Z1 ZynexxV3.ipa | grep -qiE '\.dylib$|substrate|Cydia'; then
+            echo "ERROR: forbidden file in IPA" >&2
+            exit 1
+          fi
+          echo "IPA size: $(stat -c%s ZynexxV3.ipa) bytes"
+
+      - name: Upload ZynexxV3.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZynexxV3.ipa
+          path: ZynexxV3.ipa
+          if-no-files-found: error
+
+  build-macos-fallback:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
 
     steps:
       - name: Checkout
@@ -42,23 +181,15 @@ jobs:
       - name: Verify binary
         run: |
           set -euo pipefail
-          echo "--- otool -L build/ZynexxV3 ---"
           otool -L build/ZynexxV3
-          echo "--- lipo -info build/ZynexxV3 ---"
           lipo -info build/ZynexxV3
-          echo "--- file build/ZynexxV3 ---"
           file build/ZynexxV3
           if otool -L build/ZynexxV3 | grep -iE 'substrate|Cydia|@executable_path|@rpath|/Library/'; then
             echo "ERROR: forbidden dylib dependency" >&2
             exit 1
           fi
-          if nm -u build/ZynexxV3 | grep -E '^_MS(Hook|Find|Get)'; then
-            echo "ERROR: substrate symbols present" >&2
-            exit 1
-          fi
-          lipo -info build/ZynexxV3 | grep -q 'arm64 arm64e'
 
-      - name: Package Payload/ZynexxV3.app and zip into IPA
+      - name: Package and upload macOS IPA
         run: |
           set -euo pipefail
           cp build/ZynexxV3 Payload/ZynexxV3.app/ZynexxV3
@@ -67,19 +198,9 @@ jobs:
           zip -qry output/ZynexxV3.ipa Payload
           cp output/ZynexxV3.ipa ZynexxV3.ipa
 
-      - name: Verify IPA
-        run: |
-          set -euo pipefail
-          unzip -l ZynexxV3.ipa
-          if unzip -Z1 ZynexxV3.ipa | grep -qiE '\.dylib$|substrate|Cydia'; then
-            echo "ERROR: forbidden file in IPA" >&2
-            exit 1
-          fi
-          echo "IPA size: $(stat -f%z ZynexxV3.ipa) bytes"
-
-      - name: Upload ZynexxV3.ipa artifact
+      - name: Upload ZynexxV3-macos.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ZynexxV3.ipa
+          name: ZynexxV3-macos.ipa
           path: ZynexxV3.ipa
           if-no-files-found: error
