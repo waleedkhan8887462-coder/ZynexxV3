@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout
@@ -16,12 +16,27 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y wget ca-certificates xz-utils zip unzip file python3
-          wget https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 19
-          sudo apt-get install -y lld-19
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y wget gnupg ca-certificates xz-utils zip unzip file python3
+
+          if (set -e
+              wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+              echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" | sudo tee /etc/apt/sources.list.d/llvm19.list >/dev/null
+              sudo apt-get update
+              sudo apt-get install -y clang-19 lld-19); then
+            echo "CXX=clang++-19" >> "$GITHUB_ENV"
+            echo "LLVM_FALLBACK=0" >> "$GITHUB_ENV"
+            echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+            clang++-19 --version
+          else
+            echo "LLVM 19 apt failed; falling back to Ubuntu 22.04 default clang/lld"
+            sudo rm -f /etc/apt/sources.list.d/llvm19.list
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+            echo "CXX=clang++" >> "$GITHUB_ENV"
+            echo "LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+            echo "/usr/lib/llvm-14/bin" >> "$GITHUB_PATH"
+            clang++ --version
+          fi
 
       - name: Download iOS 16.5 SDK
         run: |
@@ -48,19 +63,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build Payload/ZynexxV3.app output
-          export PATH="/usr/lib/llvm-19/bin:$PATH"
-          clang++-19 -target arm64-apple-ios14.5 -arch arm64 \
-            -fuse-ld=lld \
-            -isysroot "$SDK" \
-            -I . -I App \
+          export PATH="/usr/lib/llvm-19/bin:/usr/lib/llvm-14/bin:$PATH"
+          COMMON=(-target arm64-apple-ios14.5 -arch arm64 -fuse-ld=lld \
+            -isysroot "$SDK" -I . -I App \
             -fobjc-arc -O2 \
             -framework UIKit -framework Foundation \
-            -framework QuartzCore -framework CoreGraphics \
-            -Wl,-no_fixup_chains \
-            App/main.m App/AppDelegate.m ZynexxStart.m \
+            -framework QuartzCore -framework CoreGraphics)
+          SOURCES=(App/main.m App/AppDelegate.m ZynexxStart.m \
             Login.mm Panel.mm ThemeManager.mm Gestures.mm \
-            DadaAuth.mm Maintenance.mm \
-            -o build/ZynexxV3
+            DadaAuth.mm Maintenance.mm)
+          if "$CXX" "${COMMON[@]}" -Wl,-no_fixup_chains "${SOURCES[@]}" -o build/ZynexxV3; then
+            echo "Built with -Wl,-no_fixup_chains"
+          elif [ "${LLVM_FALLBACK:-0}" = "1" ]; then
+            echo "Older lld rejected -Wl,-no_fixup_chains; retrying with default classic opcodes"
+            "$CXX" "${COMMON[@]}" "${SOURCES[@]}" -o build/ZynexxV3
+          else
+            exit 1
+          fi
 
       - name: Sign executable with ldid -S
         run: ldid -S build/ZynexxV3
